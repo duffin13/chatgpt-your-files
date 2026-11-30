@@ -22,6 +22,7 @@ Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
+
   if (!supabaseUrl || !supabaseAnonKey) {
     return new Response(
       JSON.stringify({
@@ -29,7 +30,7 @@ Deno.serve(async (req) => {
       }),
       {
         status: 500,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       }
     );
   }
@@ -41,7 +42,7 @@ Deno.serve(async (req) => {
       JSON.stringify({ error: `No authorization header passed` }),
       {
         status: 500,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       }
     );
   }
@@ -57,71 +58,82 @@ Deno.serve(async (req) => {
     },
   });
 
-  const { messages, embedding } = await req.json();
+  try {
+    const { messages, embedding } = await req.json();
 
-  const { data: documents, error: matchError } = await supabase
-    .rpc('match_document_sections', {
-      embedding,
-      match_threshold: 0.8,
-    })
-    .select('content')
-    .limit(5);
+    const { data: documents, error: matchError } = await supabase
+      .rpc('match_document_sections', {
+        embedding,
+        match_threshold: 0.8,
+      })
+      .select('content')
+      .limit(5);
 
-  if (matchError) {
-    console.error(matchError);
+    if (matchError) {
+      console.error(matchError);
 
+      return new Response(
+        JSON.stringify({
+          error: 'There was an error reading your documents, please try again.',
+        }),
+        {
+          status: 500,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        }
+      );
+    }
+
+    const injectedDocs =
+      documents && documents.length > 0
+        ? documents.map(({ content }) => content).join('\n\n')
+        : 'No documents found';
+
+    console.log(injectedDocs);
+
+    const completionMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] =
+      [
+        {
+          role: 'user',
+          content: codeBlock`
+          You're an AI assistant who answers questions about documents.
+
+          You're a chat bot, so keep your replies succinct.
+
+          You're only allowed to use the documents below to answer the question.
+
+          If the question isn't related to these documents, say:
+          "Sorry, I couldn't find any information on that."
+
+          If the information isn't available in the below documents, say:
+          "Sorry, I couldn't find any information on that."
+
+          Do not go off topic.
+
+          Documents:
+          ${injectedDocs}
+        `,
+        },
+        ...messages,
+      ];
+
+    const completionStream = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: completionMessages,
+      max_tokens: 1024,
+      temperature: 0,
+      stream: true,
+    });
+
+    const stream = OpenAIStream(completionStream);
+    return new StreamingTextResponse(stream, { headers: corsHeaders });
+  } catch (err) {
+    console.error(err);
     return new Response(
-      JSON.stringify({
-        error: 'There was an error reading your documents, please try again.',
-      }),
+      JSON.stringify({ error: String(err) }),
       {
         status: 500,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       }
     );
   }
-
-  const injectedDocs =
-    documents && documents.length > 0
-      ? documents.map(({ content }) => content).join('\n\n')
-      : 'No documents found';
-
-  console.log(injectedDocs);
-
-  const completionMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] =
-    [
-      {
-        role: 'user',
-        content: codeBlock`
-        You're an AI assistant who answers questions about documents.
-
-        You're a chat bot, so keep your replies succinct.
-
-        You're only allowed to use the documents below to answer the question.
-
-        If the question isn't related to these documents, say:
-        "Sorry, I couldn't find any information on that."
-
-        If the information isn't available in the below documents, say:
-        "Sorry, I couldn't find any information on that."
-
-        Do not go off topic.
-
-        Documents:
-        ${injectedDocs}
-      `,
-      },
-      ...messages,
-    ];
-
-  const completionStream = await openai.chat.completions.create({
-    model: 'gpt-3.5-turbo-0613',
-    messages: completionMessages,
-    max_tokens: 1024,
-    temperature: 0,
-    stream: true,
-  });
-
-  const stream = OpenAIStream(completionStream);
-  return new StreamingTextResponse(stream, { headers: corsHeaders });
 });
